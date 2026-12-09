@@ -1,7 +1,29 @@
+/**
+ * 地图下载入口：默认直出可托管数据目录，旧交互格式仅供兼容。
+ */
+// #region 下载入口
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
 const readline = require('readline');
+const { downloadDataset } = require('./download-dataset.cjs');
+const [output, source, ...extra] = process.argv.slice(2);
+const isLegacy = output === '--legacy' && !source;
+
+if (!isLegacy) {
+    if (!output || !source || extra.length || output.startsWith('-')) {
+        console.error('用法：node down.js <新数据目录> <乡镇源配置.json>；旧格式：node down.js --legacy');
+        process.exitCode = 1;
+    } else {
+        downloadDataset(path.resolve(output), path.resolve(source))
+            .then(() => console.log(`地图目录已生成：${path.resolve(output)}`))
+            .catch((error) => {
+                console.error(error.message);
+                process.exitCode = 1;
+            });
+    }
+}
+// #endregion
 
 // 基础配置
 // 这是地图的下载地址
@@ -40,7 +62,7 @@ process.on('SIGINT', () => {
 // };
 
 // 命令行交互
-const rl = readline.createInterface({
+const rl = isLegacy && readline.createInterface({
     input: process.stdin,
     output: process.stdout
 });
@@ -440,4 +462,4 @@ process.on('unhandledRejection', (error) => {
     process.exit(1);
 });
 
-main();
+if (isLegacy) main();
