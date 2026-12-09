@@ -18,7 +18,7 @@
 ### 下载可直接使用的数据目录
 
 ```bash
-node down.js ./map-data ./township-source.json
+node down.js ./map-data-next
 ```
 
 执行一次后复制整个 `map-data` 目录即可静态托管，不需要另跑转换或发布命令。目录中 `catalog.json` 记录区划编码、名称、层级、父编码和相对文件路径；边界按层级归在 `boundaries/`，乡镇按上级编码分组，每个区划只存一份自身边界。按父编码筛选目录并读取对应边界即可下钻，按层级筛选可获取整层边界。目录内的 `metadata.json` 记录乡镇来源与版本。更新时输出到新的目录，旧目录不会被覆盖。
