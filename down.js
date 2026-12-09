@@ -11,11 +11,11 @@ const [output, source, ...extra] = process.argv.slice(2);
 const isLegacy = output === '--legacy' && !source;
 
 if (!isLegacy) {
-    if (!output || !source || extra.length || output.startsWith('-')) {
-        console.error('用法：node down.js <新数据目录> <乡镇源配置.json>；旧格式：node down.js --legacy');
+    if (!output || extra.length || output.startsWith('-')) {
+        console.error('用法：node down.js <新数据目录> [乡镇源配置.json]；旧格式：node down.js --legacy');
         process.exitCode = 1;
     } else {
-        downloadDataset(path.resolve(output), path.resolve(source))
+        downloadDataset(path.resolve(output), source && path.resolve(source))
             .then(() => console.log(`地图目录已生成：${path.resolve(output)}`))
             .catch((error) => {
                 console.error(error.message);
