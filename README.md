@@ -18,6 +18,6 @@ node down.js ./map-data-next
 
 乡镇配置须提供 `source`、`version`、`license`、`coordinateSystem`（与现有省市县数据一致的 `GCJ-02`）、`sha256`、`roster`，以及 `url` 或 `file`。有 HTTPS 地址时填写 `url`；没有稳定下载地址时只填 `file`，脚本读取本地面数据，不请求乡镇源。`file` 和 `roster` 相对于配置文件。独立名录包含 `{ "code": "九位区划编码", "name": "区划名称", "parent": "六位上级编码" }` 记录；面数据为 `FeatureCollection`，每个要素须有 `properties.adcode`、`properties.name`、`properties.parent.adcode` 和闭合的 `Polygon` 或 `MultiPolygon`。
 
-需要补齐不同地区时，配置可改用顶层 `roster` 加 `sources` 数组；各来源按上述字段配置（不重复填写 `roster`）。可在同一次下载中组合 HTTPS 数据和本地补包，同一乡镇只允许由一个来源提供，输出目录会记录各源的版本和许可。
+补齐缺口时，将配置路径作为第二个参数传入：`node down.js ./map-data-next ./township-patch.json`。配置可用顶层 `roster` 加 `sources` 数组组合 HTTPS 数据和本地补包；各来源不重复填写 `roster`。补包只接受现有 `coverage.json` 中编码、名称、上级编码均一致的缺口，不覆盖已有边界。未补齐的条目仍保留在覆盖报告中，输出会记录新旧来源的版本和许可。
 
 脚本按独立名录逐条核对。只要有可用乡镇边界，就可以发布已核验的部分；`coverage.json` 列出缺失乡镇和暂无线面的大陆末级区划。重复编码、父级不一致或无效几何仍会阻止发布。部分覆盖不代表全国完整覆盖。

@@ -219,13 +219,35 @@ function listUncoveredParents(rows, townships) {
 
 async function readInputs(configPath, get) {
     const rows = indexDataV(JSON.parse(await get(`${DATAV}infos.json`)));
-    if (!configPath) return readPreviousDataset(resolve(__dirname, 'map-data'), rows);
+    const previous = await readPreviousDataset(resolve(__dirname, 'map-data'), rows);
+    if (!configPath) return previous;
     const config = JSON.parse(await readFile(configPath, 'utf8'));
     const folder = dirname(configPath);
     const roster = JSON.parse(await readFile(resolve(folder, config.roster), 'utf8'));
     const sources = config.sources ?? [config];
-    const { index: townships, missing } = indexTownships(roster, await mergeTownshipSources(sources, folder, get));
-    return prepareInputs({ rows, townships: [...townships.values()], sources, missing });
+    const patch = indexTownships(roster, await mergeTownshipSources(sources, folder, get));
+    return mergeTownshipPatch(previous, patch, sources);
+}
+
+/**
+ * @description 用已核验的补包填补现有名录缺口，不覆盖原边界或改动覆盖统计口径。
+ * @param {object} previous 已发布的数据和缺口。
+ * @param {object} patch 补包中通过几何与名录检查的记录。
+ * @param {Array} sources 补包来源与许可。
+ * @returns {object} 可发布的增量合并结果。
+ */
+function mergeTownshipPatch(previous, { index }, sources) {
+    const { rows, townships, coverage } = previous;
+    const missingByCode = new Map(coverage.missing.map((row) => [row.code, row]));
+    for (const { row } of index.values()) {
+        const expected = missingByCode.get(row.code);
+        if (expected?.name !== row.name || expected.parent !== row.parent) {
+            throw new Error(`补包区划不属于已知缺口：${row.code}`);
+        }
+        missingByCode.delete(row.code);
+    }
+    return prepareInputs({ rows, townships: [...townships, ...index.values()],
+        sources: [...previous.sources, ...sources], missing: [...missingByCode.values()] });
 }
 
 /**
