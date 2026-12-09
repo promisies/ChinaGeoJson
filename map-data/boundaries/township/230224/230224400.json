@@ -1,0 +1,1 @@
+{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Polygon","coordinates":[[[123.35882,46.31986],[123.361223,46.318912],[123.361567,46.318912],[123.35676,46.318438],[123.35882,46.31986]]]},"properties":{"adcode":230224400,"name":"葡萄场","parent":{"adcode":230224},"level":"township"}}]}

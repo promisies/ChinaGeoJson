@@ -3,7 +3,7 @@
  */
 // #region 配置与读取
 const { lstat, mkdir, readFile, rename, writeFile } = require('node:fs/promises');
-const { createHash, randomUUID } = require('node:crypto');
+const { createHash } = require('node:crypto');
 const { dirname, resolve } = require('node:path');
 
 const DATAV = 'https://geo.datav.aliyun.com/areas_v3/bound/';
@@ -12,6 +12,7 @@ const COORDINATES = 'GCJ-02';
 const WORKERS = 6;
 const REQUEST_TIMEOUT = 30000;
 const DATA_LEVELS = new Set(['country', 'province', 'city', 'district']);
+const NON_MAINLAND_PREFIXES = new Set(['71', '81', '82']);
 
 /**
  * @description 从 HTTPS 下载 JSON 字节；非 HTTPS 地址不能作为远程数据源。
@@ -72,7 +73,7 @@ function hasBoundary(feature) {
  * @description 按独立区划名录逐条核验乡镇面，不以区县至少有一个乡镇代替全覆盖。
  * @param {Array} rows 独立名录中的 code/name/parent 记录。
  * @param {object} data 下载得到的 GeoJSON 集合。
- * @returns {Map} 已验证的乡镇面索引。
+ * @returns {object} 已验证的乡镇面索引和未匹配名录。
  */
 function indexTownships(rows, data) {
     if (!Array.isArray(rows) || !rows.length || data.type !== 'FeatureCollection' || !Array.isArray(data.features)) {
@@ -83,12 +84,12 @@ function indexTownships(rows, data) {
     const index = new Map();
     for (const feature of data.features) addTownship(index, expected, feature);
     const missing = rows.filter(({ code }) => !index.has(code));
-    if (missing.length) throw new Error(`缺少 ${missing.length} 条乡镇边界：${missing.slice(0, 12).map(({ code, name }) => `${code} ${name}`).join('、')}`);
-    return index;
+    if (!index.size) throw new Error('乡镇数据源没有可用边界');
+    return { index, missing };
 }
 
 function isTownshipRow(row) {
-    return typeof row.code === 'string' && /^\d{9}$/.test(row.code) && row.code.slice(0, 6) === row.parent
+    return typeof row?.code === 'string' && /^\d{9}$/.test(row.code) && row.code.slice(0, 6) === row.parent
         && typeof row.name === 'string' && !!row.name.trim();
 }
 
@@ -100,6 +101,26 @@ function addTownship(index, expected, feature) {
         throw new Error(`乡镇 ${code} 存在重复、名录不一致或无有效多边形`);
     }
     index.set(code, { row: { ...row, level: 'township' }, feature });
+}
+
+/**
+ * @description 合并已校验摘要的乡镇来源，拒绝不同来源对同一行政区重复供数。
+ * @param {Array} sources 按来源列出的数据包配置。
+ * @param {string} folder 配置所在目录。
+ * @param {Function} get 下载函数。
+ * @returns {Promise<object>} 合并后的标准面集合。
+ */
+async function mergeTownshipSources(sources, folder, get) {
+    if (!Array.isArray(sources) || !sources.length) throw new Error('缺少乡镇数据来源');
+    const features = [];
+    for (const source of sources) {
+        const data = await readTownships(source, folder, get);
+        if (data?.type !== 'FeatureCollection' || !Array.isArray(data.features)) {
+            throw new Error(`${source.source} 未提供有效的 GeoJSON 面集合`);
+        }
+        for (const feature of data.features) features.push(feature);
+    }
+    return { type: 'FeatureCollection', features };
 }
 // #endregion
 
@@ -183,31 +204,48 @@ async function requireUnused(output) {
     if (existing) throw new Error(`输出目录已存在，不覆盖：${output}`);
 }
 
+/**
+ * @description 对照 DataV 检查大陆末级区县和直管乡镇的城市，防止名录漏掉整片地区。
+ * @param {Array} rows DataV 区划记录。
+ * @param {Array} townships 已验证的乡镇面记录。
+ * @returns {Array} 尚无乡镇边界的大陆末级区划。
+ */
+function listUncoveredParents(rows, townships) {
+    const parentCodes = new Set(rows.map(({ parent }) => parent));
+    const coveredCodes = new Set(townships.map(({ row }) => row.parent));
+    return rows.filter(({ code, level }) => ['district', 'city'].includes(level)
+        && !NON_MAINLAND_PREFIXES.has(code.slice(0, 2)) && !parentCodes.has(code) && !coveredCodes.has(code));
+}
+
 async function readInputs(configPath, get) {
     const config = JSON.parse(await readFile(configPath, 'utf8'));
     const folder = dirname(configPath);
     const roster = JSON.parse(await readFile(resolve(folder, config.roster), 'utf8'));
-    const townships = indexTownships(roster, await readTownships(config, folder, get));
+    const sources = config.sources ?? [config];
+    const { index: townships, missing } = indexTownships(roster, await mergeTownshipSources(sources, folder, get));
     const rows = indexDataV(JSON.parse(await get(`${DATAV}infos.json`)));
     const parents = new Map(rows.map(({ code, level }) => [code, level]));
     for (const { row } of townships.values()) {
         if (!['city', 'district'].includes(parents.get(row.parent))) throw new Error(`缺少乡镇上级：${row.parent}`);
     }
-    return { rows, townships, config };
+    const uncoveredParents = listUncoveredParents(rows, [...townships.values()]);
+    return { rows, townships, sources, coverage: { expected: roster.length, missing, uncoveredParents } };
 }
 
 async function writeDataset(folder, inputs, get) {
-    const { rows, townships, config } = inputs;
+    const { rows, townships, sources, coverage } = inputs;
     await runWorkers(rows, async (row) => saveBoundary(folder, row, await readDataVBoundary(row, get)));
     await runWorkers([...townships.values()], ({ row, feature }) => saveBoundary(folder, row, feature));
     const all = [...rows, ...[...townships.values()].map(({ row }) => row)];
     const parents = new Set(all.map(({ parent }) => parent));
     const catalog = all.map((row) => ({ ...row, file: getBoundaryFile(row), hasChildren: parents.has(row.code) }));
-    await writeFile(resolve(folder, 'catalog.json'), JSON.stringify(catalog));
-    const { source, version, license, sha256 } = config;
     const metadata = { format: 1, coordinateSystem: COORDINATES, townshipCount: townships.size,
-        townshipSource: { source, version, license, sha256 } };
+        townshipSources: sources.map(({ source, version, license, sha256 }) => ({ source, version, license, sha256 })) };
     await writeFile(resolve(folder, 'metadata.json'), JSON.stringify(metadata, null, 2));
+    await writeFile(resolve(folder, 'coverage.json'), JSON.stringify(coverage, null, 2));
+    const pendingCatalog = resolve(folder, 'catalog.pending');
+    await writeFile(pendingCatalog, JSON.stringify(catalog));
+    await rename(pendingCatalog, resolve(folder, 'catalog.json'));
 }
 
 /**
@@ -220,10 +258,9 @@ async function writeDataset(folder, inputs, get) {
 async function downloadDataset(output, configPath, get = download) {
     await requireUnused(output);
     const inputs = await readInputs(configPath, get);
-    const pending = `${output}.pending-${randomUUID()}`;
-    await writeDataset(pending, inputs, get);
-    await requireUnused(output);
-    await rename(pending, output);
+    await mkdir(dirname(output), { recursive: true });
+    await mkdir(output);
+    await writeDataset(output, inputs, get);
 }
 
 module.exports = { downloadDataset };

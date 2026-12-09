@@ -1,0 +1,1 @@
+{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Polygon","coordinates":[[[123.299515,41.978501],[123.312218,41.971003],[123.306596,41.962515],[123.298184,41.964958],[123.286598,41.968323],[123.299515,41.978501]]]},"properties":{"adcode":210114404,"name":"监狱城","parent":{"adcode":210114},"level":"township"}}]}
