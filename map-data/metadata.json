@@ -1,0 +1,13 @@
+{
+  "format": 1,
+  "coordinateSystem": "GCJ-02",
+  "townshipCount": 30734,
+  "townshipSources": [
+    {
+      "source": "https://gitcode.com/open-source-toolkit/ed724",
+      "version": "2018 SHP snapshot; WGS84 to GCJ-02; exact hierarchy match",
+      "license": "CC-BY-SA-4.0",
+      "sha256": "4d069a4bc5069368acf3da493254ac54257ab26377533ecabdf5f0b72d75c641"
+    }
+  ]
+}
