@@ -2,16 +2,19 @@
  * 支撑 down.js 一次下载并输出可直接托管的地图数据目录。
  */
 // #region 配置与读取
-const { lstat, mkdir, readFile, rename, writeFile } = require('node:fs/promises');
-const { createHash } = require('node:crypto');
+const { lstat, mkdir, readFile, rename, unlink, writeFile } = require('node:fs/promises');
+const { createHash, randomUUID } = require('node:crypto');
 const { dirname, resolve } = require('node:path');
+const { isDeepStrictEqual } = require('node:util');
 
 const DATAV = 'https://geo.datav.aliyun.com/areas_v3/bound/';
 const ROOT_CODE = '100000';
 const COORDINATES = 'GCJ-02';
 const WORKERS = 6;
 const REQUEST_TIMEOUT = 30000;
+const MIN_PARENT_OVERLAP = 0.95;
 const DATA_LEVELS = new Set(['country', 'province', 'city', 'district']);
+const STORED_LEVELS = new Set(['china', 'province', 'city', 'district']);
 const NON_MAINLAND_PREFIXES = new Set(['71', '81', '82']);
 
 /**
@@ -75,11 +78,11 @@ function hasBoundary(feature) {
  * @param {object} data 下载得到的 GeoJSON 集合。
  * @returns {object} 已验证的乡镇面索引和未匹配名录。
  */
-function indexTownships(rows, data) {
+function indexTownships(rows, data, parentCodeMappings = []) {
     if (!Array.isArray(rows) || !rows.length || data.type !== 'FeatureCollection' || !Array.isArray(data.features)) {
         throw new Error('缺少有效的乡镇名录或边界集合');
     }
-    const expected = new Map(rows.map((row) => [row.code, row]));
+    const expected = new Map(rows.map((row) => [row.code, applyParentMapping(row, parentCodeMappings)]));
     if (expected.size !== rows.length || !rows.every(isTownshipRow)) throw new Error('乡镇名录存在无效或重复区划');
     const index = new Map();
     for (const feature of data.features) addTownship(index, expected, feature);
@@ -89,15 +92,49 @@ function indexTownships(rows, data) {
 }
 
 function isTownshipRow(row) {
-    return typeof row?.code === 'string' && /^\d{9}$/.test(row.code) && row.code.slice(0, 6) === row.parent
-        && typeof row.name === 'string' && !!row.name.trim();
+    const sourceParentCode = row?.sourceParentCode;
+    const hasCurrentParent = row?.code?.slice(0, 6) === row?.parent;
+    const hasMappedParent = sourceParentCode === row?.code?.slice(0, 6) && row?.parent !== sourceParentCode;
+    return typeof row?.code === 'string' && /^\d{9}$/.test(row.code) && /^\d{6}$/.test(row.parent)
+        && (hasCurrentParent || hasMappedParent) && typeof row.name === 'string' && !!row.name.trim();
+}
+
+/**
+ * @description 仅应用来源配置明确声明的父码映射，保留乡镇原始行政区划编码。
+ * @param {object} row 独立行政区划名录记录。
+ * @param {Array} mappings 来源配置中的父码映射。
+ * @returns {object} 使用当前地图目录父级的名录记录。
+ */
+function applyParentMapping(row, mappings) {
+    if (!Array.isArray(mappings)) throw new Error('父级编码映射必须为数组');
+    const mapping = mappings.find(({ sourceParentCode }) => sourceParentCode === row.code.slice(0, 6));
+    if (!mapping) return row;
+    if (!/^\d{6}$/.test(mapping.targetParentCode) || !/^\d{6}$/.test(mapping.sourceParentCode)
+        || Number(mapping.minOverlap) < MIN_PARENT_OVERLAP) throw new Error(`父级编码映射无效：${row.code}`);
+    return { ...row, parent: mapping.targetParentCode, sourceParentCode: mapping.sourceParentCode };
+}
+
+/**
+ * @description 只用已记录的 ODbL 父码声明重挂同编码缺口，保留乡镇原始区划码。
+ * @param {Array} rows 当前缺口名录。
+ * @param {Array} sources 带来源许可的已验证数据源。
+ * @returns {Array} 按当前父区划目录映射的缺口名录。
+ */
+function remapMissingParents(rows, sources) {
+    const mappings = sources.flatMap(({ license, parentCodeMappings = [] }) =>
+        license === 'ODbL-1.0' ? parentCodeMappings : []);
+    return rows.map((row) => applyParentMapping(row, mappings));
 }
 
 function addTownship(index, expected, feature) {
     const { adcode, name, parent } = feature?.properties ?? {};
     const code = String(adcode);
     const row = expected.get(code);
-    if (!row || index.has(code) || row.name !== name || row.parent !== String(parent?.adcode) || !hasBoundary(feature)) {
+    const props = feature?.properties ?? {};
+    const hasValidParentMapping = !row?.sourceParentCode || (props.sourceParentCode === row.sourceParentCode
+        && Number(props.sourceParentOverlap) >= MIN_PARENT_OVERLAP && Number(props.sourceRelationId) > 0);
+    if (!row || index.has(code) || row.name !== name || row.parent !== String(parent?.adcode)
+        || !hasValidParentMapping || !hasBoundary(feature)) {
         throw new Error(`乡镇 ${code} 存在重复、名录不一致或无有效多边形`);
     }
     index.set(code, { row: { ...row, level: 'township' }, feature });
@@ -159,19 +196,15 @@ async function readDataVBoundary(row, get) {
 }
 
 /**
- * @description 按区划编码保存一份自身边界，目录内文件可直接被静态站点读取。
- * @param {string} folder 正在生成的数据目录。
+ * @description 整理单区自身边界供静态站点直接读取。
  * @param {object} row 统一的区划记录。
  * @param {object} feature 已校验面要素。
- * @returns {Promise<void>} 文件写入完成。
+ * @returns {object} 标准 GeoJSON 集合。
  */
-async function saveBoundary(folder, row, feature) {
+function formatBoundary(row, feature) {
     const properties = { ...feature.properties, adcode: Number(row.code), name: row.name,
         level: row.level, parent: { adcode: row.parent ? Number(row.parent) : null } };
-    const data = { type: 'FeatureCollection', features: [{ ...feature, properties }] };
-    const file = resolve(folder, getBoundaryFile(row));
-    await mkdir(dirname(file), { recursive: true });
-    await writeFile(file, JSON.stringify(data));
+    return { type: 'FeatureCollection', features: [{ ...feature, properties }] };
 }
 
 /**
@@ -197,11 +230,8 @@ async function runWorkers(rows, task) {
     if (failure) throw failure;
 }
 
-async function requireUnused(output) {
-    const existing = await lstat(output).catch((error) => {
-        if (error.code !== 'ENOENT') throw error;
-    });
-    if (existing) throw new Error(`输出目录已存在，不覆盖：${output}`);
+function ignoreMissing(error) {
+    if (error.code !== 'ENOENT') throw error;
 }
 
 /**
@@ -217,16 +247,19 @@ function listUncoveredParents(rows, townships) {
         && !NON_MAINLAND_PREFIXES.has(code.slice(0, 2)) && !parentCodes.has(code) && !coveredCodes.has(code));
 }
 
-async function readInputs(configPath, get) {
+async function readInputs(folder, configPath, get) {
     const rows = indexDataV(JSON.parse(await get(`${DATAV}infos.json`)));
-    const previous = await readPreviousDataset(resolve(__dirname, 'map-data'), rows);
+    const previous = await readPreviousDataset(folder, rows);
     if (!configPath) return previous;
     const config = JSON.parse(await readFile(configPath, 'utf8'));
-    const folder = dirname(configPath);
-    const roster = JSON.parse(await readFile(resolve(folder, config.roster), 'utf8'));
+    const configFolder = dirname(configPath);
+    const roster = JSON.parse(await readFile(resolve(configFolder, config.roster), 'utf8'));
     const sources = config.sources ?? [config];
-    const patch = indexTownships(roster, await mergeTownshipSources(sources, folder, get));
-    return mergeTownshipPatch(previous, patch, sources);
+    const data = await mergeTownshipSources(sources, configFolder, get);
+    const parentCodeMappings = config.parentCodeMappings ?? [];
+    const patch = indexTownships(roster, data, parentCodeMappings);
+    const trustedSources = sources.map((source) => ({ ...source, parentCodeMappings }));
+    return mergeTownshipPatch(previous, patch, trustedSources, parentCodeMappings);
 }
 
 /**
@@ -236,18 +269,48 @@ async function readInputs(configPath, get) {
  * @param {Array} sources 补包来源与许可。
  * @returns {object} 可发布的增量合并结果。
  */
-function mergeTownshipPatch(previous, { index }, sources) {
+function mergeTownshipPatch(previous, { index }, sources, parentCodeMappings = []) {
     const { rows, townships, coverage } = previous;
-    const missingByCode = new Map(coverage.missing.map((row) => [row.code, row]));
-    for (const { row } of index.values()) {
+    const patchSources = sources.map((source) => ({ ...source, parentCodeMappings }));
+    const missingByCode = new Map(remapMissingParents(coverage.missing, patchSources)
+        .map((row) => [row.code, row]));
+    const parentLevels = new Map(rows.map(({ code, level }) => [code, level]));
+    const existingCodes = new Set(townships.map(({ row }) => row.code));
+    for (const entry of index.values()) {
+        const { row } = entry;
         const expected = missingByCode.get(row.code);
-        if (expected?.name !== row.name || expected.parent !== row.parent) {
+        if (expected && (expected.name !== row.name || expected.parent !== row.parent)) {
             throw new Error(`补包区划不属于已知缺口：${row.code}`);
         }
-        missingByCode.delete(row.code);
+        if (expected) missingByCode.delete(row.code);
+        else if (!existingCodes.has(row.code) && !isVerifiedParentRemap(entry, sources, parentLevels)) {
+            throw new Error(`补包区划不属于已知缺口或受信父码映射：${row.code}`);
+        }
     }
-    return prepareInputs({ rows, townships: [...townships, ...index.values()],
-        sources: [...previous.sources, ...sources], missing: [...missingByCode.values()] });
+    const additions = [...index.values()].filter(({ row }) => !existingCodes.has(row.code));
+    const knownSources = new Set(previous.sources.map(({ source, sha256 }) => `${source}:${sha256}`));
+    return prepareInputs({ rows, townships: [...townships, ...additions],
+        sources: [...previous.sources, ...sources.filter(({ source, sha256 }) => !knownSources.has(`${source}:${sha256}`))],
+        missing: [...missingByCode.values()] });
+}
+
+/**
+ * @description 仅允许带来源关系证据、ODbL 配置和空间阈值的显式父码映射。
+ * @param entry 已核验的区划记录和 GeoJSON 要素。
+ * @param sources 已声明许可与映射范围的数据源。
+ * @param parentLevels 当前权威目录中的父级层级。
+ * @returns 映射声明和边界属性完全一致时返回 true。
+ */
+function isVerifiedParentRemap({ row, feature }, sources, parentLevels) {
+    if (!row.sourceParentCode || row.sourceParentCode !== row.code.slice(0, 6)
+        || parentLevels.get(row.parent) !== 'district') return false;
+    const properties = feature.properties ?? {};
+    return sources.some(({ license, parentCodeMappings = [] }) => license === 'ODbL-1.0'
+        && parentCodeMappings.some((mapping) => mapping.sourceParentCode === row.sourceParentCode
+            && mapping.targetParentCode === row.parent && mapping.minOverlap >= MIN_PARENT_OVERLAP))
+        && properties.sourceParentCode === row.sourceParentCode
+        && Number(properties.sourceParentOverlap) >= MIN_PARENT_OVERLAP
+        && Number(properties.sourceRelationId) > 0;
 }
 
 /**
@@ -260,14 +323,31 @@ async function readPreviousDataset(folder, rows) {
     const [catalog, metadata, coverage] = await Promise.all(
         ['catalog', 'metadata', 'coverage'].map(async (name) => JSON.parse(await readFile(resolve(folder, `${name}.json`), 'utf8')))
     );
-    const previous = catalog.filter(({ level }) => level === 'township');
+    const parentCodeMappings = metadata.townshipSources?.flatMap(({ parentCodeMappings: mappings = [] }) => mappings) ?? [];
+    const previous = catalog.filter(({ level }) => level === 'township').map((row) =>
+        restoreParentMapping(row, parentCodeMappings));
     if (metadata.format !== 1 || metadata.coordinateSystem !== COORDINATES || !previous.length
         || previous.length !== metadata.townshipCount || !Array.isArray(metadata.townshipSources)
         || coverage.expected !== previous.length + coverage.missing.length || !previous.every(isTownshipRow)) {
         throw new Error('现有乡镇数据目录不完整，请提供乡镇源配置');
     }
-    const townships = previous.map(({ code, name, parent, level }) => ({ row: { code, name, parent, level }, folder }));
-    return prepareInputs({ rows, townships, sources: metadata.townshipSources, missing: coverage.missing });
+    const townships = previous.map(({ code, name, parent, level, sourceParentCode }) => ({
+        row: { code, name, parent, level, sourceParentCode }, folder
+    }));
+    const missing = remapMissingParents(coverage.missing, metadata.townshipSources);
+    return prepareInputs({ rows, townships, sources: metadata.townshipSources, missing });
+}
+
+/**
+ * @description 从来源元数据恢复目录中省略的源父码，确保后续增量刷新仍能校验映射关系。
+ * @param {object} row 已发布目录中的乡镇记录。
+ * @param {Array} mappings 已记录的受信父码映射。
+ * @returns {object} 带有可验证源父码的乡镇记录。
+ */
+function restoreParentMapping(row, mappings) {
+    const mapping = mappings.find(({ sourceParentCode, targetParentCode }) =>
+        sourceParentCode === row.code.slice(0, 6) && targetParentCode === row.parent);
+    return mapping ? { ...row, sourceParentCode: mapping.sourceParentCode } : row;
 }
 
 /**
@@ -301,35 +381,108 @@ async function readTownshipBoundary({ row, feature, folder }) {
     return index.get(row.code).feature;
 }
 
-async function writeDataset(folder, inputs, get) {
-    const { rows, townships, sources, coverage } = inputs;
-    await runWorkers(rows, async (row) => saveBoundary(folder, row, await readDataVBoundary(row, get)));
-    await runWorkers(townships, async (township) => saveBoundary(folder, township.row, await readTownshipBoundary(township)));
-    const all = [...rows, ...townships.map(({ row }) => row)];
-    const parents = new Set(all.map(({ parent }) => parent));
-    const catalog = all.map((row) => ({ ...row, file: getBoundaryFile(row), hasChildren: parents.has(row.code) }));
-    const metadata = { format: 1, coordinateSystem: COORDINATES, townshipCount: townships.length,
-        townshipSources: sources.map(({ source, version, license, sha256 }) => ({ source, version, license, sha256 })) };
-    await writeFile(resolve(folder, 'metadata.json'), JSON.stringify(metadata, null, 2));
-    await writeFile(resolve(folder, 'coverage.json'), JSON.stringify(coverage, null, 2));
-    const pendingCatalog = resolve(folder, 'catalog.pending');
-    await writeFile(pendingCatalog, JSON.stringify(catalog));
-    await rename(pendingCatalog, resolve(folder, 'catalog.json'));
+/**
+ * @description 仅记录内容变化，忽略 JSON 格式及对象键顺序差异。
+ * @param {Map} changes 待写文件及其内容。
+ * @param {string} file 目标文件。
+ * @param {object} data 校验后的数据。
+ * @returns {Promise<void>} 完成比较。
+ */
+async function queueChange(changes, file, data) {
+    const previous = await readFile(file, 'utf8').catch(ignoreMissing);
+    if (previous === undefined || !isDeepStrictEqual(JSON.parse(previous), data)) {
+        changes.set(file, JSON.stringify(data));
+    }
 }
 
 /**
- * @description 下载和校验完成后一次交付独立目录，不更新正在使用的版本。
- * @param {string} output 最终目录，必须尚未存在。
+ * @description 在原文件旁写入完整文本后替换，避免客户端读取半份 JSON。
+ * @param {string} file 目标文件。
+ * @param {string} content 待发布文本。
+ * @returns {Promise<void>} 文件发布完成。
+ */
+async function publishFile(file, content) {
+    const pending = `${file}.${randomUUID()}.tmp`;
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(pending, content, { flag: 'wx' })
+        .then(() => rename(pending, file))
+        .finally(() => unlink(pending).catch(ignoreMissing));
+}
+
+/**
+ * @description 先收集所有数据差异；默认刷新跳过已存在的乡镇文件。
+ * @param {string} folder 目标数据目录。
+ * @param {object} inputs 区划、边界与覆盖信息。
+ * @param {Function} get 下载函数。
+ * @returns {Promise<Map>} 按发布顺序排列的变更文件。
+ */
+async function collectChanges(folder, inputs, get) {
+    const changes = new Map();
+    await runWorkers(inputs.rows, async (row) => queueChange(changes, resolve(folder, getBoundaryFile(row)),
+        formatBoundary(row, await readDataVBoundary(row, get))));
+    await runWorkers(inputs.townships.filter((item) => item.folder !== folder), async (item) =>
+        queueChange(changes, resolve(folder, getBoundaryFile(item.row)),
+            formatBoundary(item.row, await readTownshipBoundary(item))));
+    await queueIndexes(changes, folder, inputs);
+    return changes;
+}
+
+/**
+ * @description 汇总来源及覆盖情况，最后排入下钻目录索引。
+ * @param {Map} changes 已收集的变更。
+ * @param {string} folder 目标数据目录。
+ * @param {object} inputs 下载输入。
+ * @returns {Promise<void>} 完成索引比较。
+ */
+async function queueIndexes(changes, folder, inputs) {
+    const { rows, townships, sources, coverage } = inputs;
+    const all = [...rows, ...townships.map(({ row }) => {
+        const { sourceParentCode, ...catalogRow } = row;
+        return catalogRow;
+    })];
+    const parents = new Set(all.map(({ parent }) => parent));
+    const catalog = all.map((row) => ({ ...row, file: getBoundaryFile(row), hasChildren: parents.has(row.code) }));
+    const metadata = { format: 1, coordinateSystem: COORDINATES, townshipCount: townships.length,
+        townshipSources: sources.map(({ source, version, license, sha256, parentCodeMappings: mappings }) => ({
+            source, version, license, sha256, ...(mappings?.length ? { parentCodeMappings: mappings } : {})
+        })) };
+    await queueChange(changes, resolve(folder, 'metadata.json'), metadata);
+    await queueChange(changes, resolve(folder, 'coverage.json'), coverage);
+    await queueChange(changes, resolve(folder, 'catalog.json'), catalog);
+}
+
+/**
+ * @description 在新索引发布后删除已退出名录的省市区边界，绝不遍历或删除乡镇目录。
+ * @param {string} folder 数据目录。
+ * @param {Array} rows 最新名录。
+ * @returns {Promise<Array>} 待移除的规范边界路径。
+ */
+async function listRemovedBoundaries(folder, rows) {
+    const previous = await readFile(resolve(folder, 'catalog.json'), 'utf8').catch(ignoreMissing);
+    if (previous === undefined) return [];
+    const active = new Set(rows.map(getBoundaryFile));
+    return JSON.parse(previous).filter(({ code, level }) => /^\d{6}$/.test(code) && STORED_LEVELS.has(level))
+        .map(getBoundaryFile).filter((file) => !active.has(file)).map((file) => resolve(folder, file));
+}
+
+/**
+ * @description 校验全部下载内容后差量更新目标目录，或生成新的可托管目录。
+ * @param {string} output 目标数据目录。
  * @param {string|undefined} configPath 乡镇源配置；未传则沿用仓库内现有地图目录。
  * @param {Function} get 可选下载实现，用于离线核对目录契约。
- * @returns {Promise<void>} 数据目录完整写出。
+ * @returns {Promise<object>} 写入和删除文件的数量。
  */
 async function downloadDataset(output, configPath, get = download) {
-    await requireUnused(output);
-    const inputs = await readInputs(configPath, get);
-    await mkdir(dirname(output), { recursive: true });
-    await mkdir(output);
-    await writeDataset(output, inputs, get);
+    const folder = resolve(output);
+    const existing = await lstat(folder).catch(ignoreMissing);
+    if (existing && !existing.isDirectory()) throw new Error(`目标不是数据目录：${folder}`);
+    const base = existing ? folder : resolve(__dirname, 'map-data');
+    const inputs = await readInputs(base, configPath, get);
+    const changes = await collectChanges(folder, inputs, get);
+    const obsolete = await listRemovedBoundaries(folder, inputs.rows);
+    for (const [file, content] of changes) await publishFile(file, content);
+    await runWorkers(obsolete, (file) => unlink(file).catch(ignoreMissing));
+    return { updated: changes.size, removed: obsolete.length };
 }
 
 module.exports = { downloadDataset };
