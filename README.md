@@ -22,6 +22,8 @@ node down.js
 
 复制整个 `map-data` 目录即可静态托管。`catalog.json` 记录区划编码、名称、层级、父编码和相对文件路径；边界按层级归在 `boundaries/`，乡镇按上级编码分组。按父编码筛选可下钻，按层级筛选可获取整层边界。`metadata.json` 记录乡镇来源与版本。
 
+若索引发布或旧边界清理中断，排除文件占用等原因后，对同一目录重跑 `node down.js`。脚本会先完成上次发布并退出，不重新下载。目录存在 `.publish-pending.json` 时不要删除该文件，也不要复制或部署该目录。
+
 乡镇配置须提供 `source`、`version`、`license`、`coordinateSystem`（与现有省市县数据一致的 `GCJ-02`）、`sha256`、`roster`，以及 `url` 或 `file`。有 HTTPS 地址时填写 `url`；没有稳定下载地址时只填 `file`，脚本读取本地面数据，不请求乡镇源。`file` 和 `roster` 相对于配置文件。独立名录包含 `{ "code": "九位区划编码", "name": "区划名称", "parent": "六位上级编码" }` 记录；面数据为 `FeatureCollection`，每个要素须有 `properties.adcode`、`properties.name`、`properties.parent.adcode` 和闭合的 `Polygon` 或 `MultiPolygon`。
 
 补齐缺口时，将配置路径作为第二个参数传入：`node down.js ./map-data ./township-patch.json`。配置可用顶层 `roster` 加 `sources` 数组组合 HTTPS 数据和本地补包；各来源不重复填写 `roster`。补包只接受现有 `coverage.json` 中编码、名称、上级编码均一致的缺口，不覆盖已有边界。未补齐的条目仍保留在覆盖报告中，输出会记录新旧来源的版本和许可。

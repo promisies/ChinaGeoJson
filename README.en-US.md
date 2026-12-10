@@ -6,6 +6,8 @@ Copy or host the entire `map-data/` directory. Look up regions in `catalog.json`
 
 Run `node down.js` to refresh `map-data/` in place. The script validates all downloads before writing changed files and leaves existing township boundaries untouched. Run `node down.js ./map-data-next` to assemble a separate directory for review. For supplemental township data, see the Chinese README.
 
+If index publication or obsolete boundary cleanup is interrupted, clear the file lock or other cause and rerun the command for the same directory. The script finishes the previous publication and exits without downloading again. Do not remove `.publish-pending.json` or deploy the directory while that file is present.
+
 The township polygons are derived from a [2018 boundary snapshot](https://gitcode.com/open-source-toolkit/ed724) under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). They are not current official boundaries or complete nationwide coverage.
 
 Some township boundaries come from OpenStreetMap relations under [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/). The map displays OpenStreetMap contributor attribution. Source licenses are recorded individually in `map-data/metadata.json`.

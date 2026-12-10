@@ -4,14 +4,20 @@
 // #region 配置与读取
 const { lstat, mkdir, readFile, rename, unlink, writeFile } = require('node:fs/promises');
 const { createHash, randomUUID } = require('node:crypto');
-const { dirname, resolve } = require('node:path');
+const { dirname, relative, resolve } = require('node:path');
 const { isDeepStrictEqual } = require('node:util');
+const { setTimeout: delay } = require('node:timers/promises');
 
 const DATAV = 'https://geo.datav.aliyun.com/areas_v3/bound/';
 const ROOT_CODE = '100000';
 const COORDINATES = 'GCJ-02';
 const WORKERS = 6;
 const REQUEST_TIMEOUT = 30000;
+const PUBLISH_JOURNAL = '.publish-pending.json';
+const INDEX_FILES = ['metadata.json', 'coverage.json', 'catalog.json'];
+const REGION_FILE = /^boundaries\/(china|province|city|district)\/\d{6}\.json$/;
+const REPLACE_RETRY_MS = [100, 250, 500];
+const RETRYABLE_REPLACE_ERRORS = new Set(['EPERM', 'EACCES', 'EBUSY']);
 const MIN_PARENT_OVERLAP = 0.95;
 const DATA_LEVELS = new Set(['country', 'province', 'city', 'district']);
 const STORED_LEVELS = new Set(['china', 'province', 'city', 'district']);
@@ -405,8 +411,20 @@ async function publishFile(file, content) {
     const pending = `${file}.${randomUUID()}.tmp`;
     await mkdir(dirname(file), { recursive: true });
     await writeFile(pending, content, { flag: 'wx' })
-        .then(() => rename(pending, file))
+        .then(() => replaceFile(pending, file))
         .finally(() => unlink(pending).catch(ignoreMissing));
+}
+
+async function replaceFile(pending, file) {
+    for (const wait of REPLACE_RETRY_MS) {
+        try {
+            return await rename(pending, file);
+        } catch (error) {
+            if (!RETRYABLE_REPLACE_ERRORS.has(error.code)) throw error;
+            await delay(wait);
+        }
+    }
+    await rename(pending, file);
 }
 
 /**
@@ -446,9 +464,69 @@ async function queueIndexes(changes, folder, inputs) {
         townshipSources: sources.map(({ source, version, license, sha256, parentCodeMappings: mappings }) => ({
             source, version, license, sha256, ...(mappings?.length ? { parentCodeMappings: mappings } : {})
         })) };
-    await queueChange(changes, resolve(folder, 'metadata.json'), metadata);
-    await queueChange(changes, resolve(folder, 'coverage.json'), coverage);
-    await queueChange(changes, resolve(folder, 'catalog.json'), catalog);
+    for (const [name, value] of Object.entries({ metadata, coverage, catalog })) {
+        await queueChange(changes, resolve(folder, `${name}.json`), value);
+    }
+}
+
+/**
+ * @description 先写边界，再记录待发布索引，避免恢复时引用尚未写入的边界。
+ * @param {string} folder 地图数据目录。
+ * @param {Map} changes 数据文件与索引文件的差异。
+ * @param {Array<string>} obsolete 待删除的旧省市区边界相对路径。
+ * @returns {Promise<number>} 删除的旧边界数量。
+ */
+async function publishChanges(folder, changes, obsolete) {
+    const indexPaths = new Set(INDEX_FILES.map(name => resolve(folder, name)));
+    for (const [file, content] of changes) {
+        if (!indexPaths.has(file)) await publishFile(file, content);
+    }
+    const indexes = Object.fromEntries(INDEX_FILES.filter(name => changes.has(resolve(folder, name)))
+        .map(name => [name, changes.get(resolve(folder, name))]));
+    if (!Object.keys(indexes).length && !obsolete.length) return 0;
+    await publishFile(resolve(folder, PUBLISH_JOURNAL), JSON.stringify({ format: 1, indexes, obsolete }));
+    return (await recoverPendingPublish(folder)).removed;
+}
+
+/**
+ * @description 继续上次未完成的索引发布；日志存在或损坏时不下载或写入新快照。
+ * @param {string} folder 地图数据目录。
+ * @returns {Promise<object|null>} 恢复写入统计；没有待发布索引时返回 null。
+ */
+async function recoverPendingPublish(folder) {
+    const journal = resolve(folder, PUBLISH_JOURNAL);
+    const text = await readFile(journal, 'utf8').catch(ignoreMissing);
+    if (text === undefined) return null;
+    const record = JSON.parse(text);
+    if (record?.format !== 1 || !record.indexes || !Array.isArray(record.obsolete)
+        || Object.entries(record.indexes).some(([name, content]) => !INDEX_FILES.includes(name) || typeof content !== 'string')
+        || record.obsolete.some(file => typeof file !== 'string' || !REGION_FILE.test(file))) {
+        throw new Error('地图索引恢复日志无效，已停止更新以保护数据目录');
+    }
+    for (const content of Object.values(record.indexes)) JSON.parse(content);
+    let updated = 0;
+    for (const name of INDEX_FILES) {
+        const content = record.indexes[name];
+        if (!content || content === await readFile(resolve(folder, name), 'utf8').catch(ignoreMissing)) continue;
+        await publishFile(resolve(folder, name), content);
+        updated++;
+    }
+    const removed = await removeObsolete(folder, record.obsolete);
+    await unlink(journal);
+    return { updated, removed };
+}
+
+/**
+ * @description 索引发布后清理已退出目录的省市区边界，恢复时跳过已清理文件。
+ * @param {string} folder 地图数据目录。
+ * @param {Array<string>} obsolete 已校验的相对路径。
+ * @returns {Promise<number>} 实际删除的文件数。
+ */
+async function removeObsolete(folder, obsolete) {
+    let removed = 0;
+    await runWorkers(obsolete, file => unlink(resolve(folder, file))
+        .then(() => { removed++; }).catch(ignoreMissing));
+    return removed;
 }
 
 /**
@@ -476,13 +554,15 @@ async function downloadDataset(output, configPath, get = download) {
     const folder = resolve(output);
     const existing = await lstat(folder).catch(ignoreMissing);
     if (existing && !existing.isDirectory()) throw new Error(`目标不是数据目录：${folder}`);
+    const recovery = existing && await recoverPendingPublish(folder);
+    if (recovery) return recovery;
     const base = existing ? folder : resolve(__dirname, 'map-data');
     const inputs = await readInputs(base, configPath, get);
     const changes = await collectChanges(folder, inputs, get);
-    const obsolete = await listRemovedBoundaries(folder, inputs.rows);
-    for (const [file, content] of changes) await publishFile(file, content);
-    await runWorkers(obsolete, (file) => unlink(file).catch(ignoreMissing));
-    return { updated: changes.size, removed: obsolete.length };
+    const obsolete = (await listRemovedBoundaries(folder, inputs.rows))
+        .map(file => relative(folder, file).replaceAll('\\', '/'));
+    const removed = await publishChanges(folder, changes, obsolete);
+    return { updated: changes.size, removed };
 }
 
 module.exports = { downloadDataset };
