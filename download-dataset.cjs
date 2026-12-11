@@ -15,7 +15,7 @@ const WORKERS = 6;
 const REQUEST_TIMEOUT = 30000;
 const PUBLISH_JOURNAL = '.publish-pending.json';
 const INDEX_FILES = ['metadata.json', 'coverage.json', 'catalog.json'];
-const REGION_FILE = /^boundaries\/(china|province|city|district)\/\d{6}\.json$/;
+const REGION_FILE = /^boundaries\/(?:(china|province|city|district)\/\d{6}|township\/\d{6}\/\d{9})\.json$/;
 const REPLACE_RETRY_MS = [100, 250, 500];
 const RETRYABLE_REPLACE_ERRORS = new Set(['EPERM', 'EACCES', 'EBUSY']);
 const MIN_PARENT_OVERLAP = 0.95;
@@ -254,18 +254,177 @@ function listUncoveredParents(rows, townships) {
 }
 
 async function readInputs(folder, configPath, get) {
-    const rows = indexDataV(JSON.parse(await get(`${DATAV}infos.json`)));
+    const metadata = JSON.parse(await readFile(resolve(folder, 'metadata.json'), 'utf8'));
+    const upstream = indexDataV(JSON.parse(await get(`${DATAV}infos.json`)));
+    const overlay = metadata.districtOverlay;
+    const rows = overlay ? mergeDistrictRows(upstream, overlay) : upstream;
     const previous = await readPreviousDataset(folder, rows);
-    if (!configPath) return previous;
+    const districts = overlay ? await readOverlayDistricts(folder, overlay.active) : new Map();
+    if (!configPath) return { ...previous, overlay, districts };
     const config = JSON.parse(await readFile(configPath, 'utf8'));
     const configFolder = dirname(configPath);
+    if (config.districtMigration) {
+        return readDistrictMigration({ ...previous, overlay, districts }, config, { folder: configFolder, get });
+    }
     const roster = JSON.parse(await readFile(resolve(configFolder, config.roster), 'utf8'));
     const sources = config.sources ?? [config];
     const data = await mergeTownshipSources(sources, configFolder, get);
     const parentCodeMappings = config.parentCodeMappings ?? [];
     const patch = indexTownships(roster, data, parentCodeMappings);
     const trustedSources = sources.map((source) => ({ ...source, parentCodeMappings }));
-    return mergeTownshipPatch(previous, patch, trustedSources, parentCodeMappings);
+    await applyTownshipReplacements(previous.townships, patch.index, config.replaceTownships);
+    return { ...mergeTownshipPatch(previous, patch, trustedSources, parentCodeMappings), overlay, districts };
+}
+
+/**
+ * @description 将已核验的区县和完整乡镇名录作为同一组迁移，不接受半组数据。
+ * @param {object} previous 现有地图快照。
+ * @param {object} config 迁移来源、完整名录和退役区县。
+ * @param {object} context 来源目录及下载方式。
+ * @returns {Promise<object>} 可供差量发布的地图快照。
+ */
+async function readDistrictMigration(previous, config, { folder, get }) {
+    const data = await readTownships(config, folder, get);
+    if (data?.type !== 'FeatureCollection' || !Array.isArray(data.features)) throw new Error('区县迁移数据无效');
+    const roster = JSON.parse(await readFile(resolve(folder, config.roster), 'utf8'));
+    const source = { source: config.source, license: config.license, version: config.version, sha256: config.sha256 };
+    return applyDistrictMigration(previous, { ...config.districtMigration, roster, data }, source);
+}
+
+/**
+ * @description 以完整新区划替代指定区县，其他地区记录原样保留。
+ * @param {object} previous 当前可用数据集。
+ * @param {object} migration 区县、乡镇与边界集合。
+ * @param {object} source 边界来源声明。
+ * @returns {object} 更新后的目录、边界及覆盖记录。
+ */
+function applyDistrictMigration(previous, migration, source) {
+    const { active, retired, roster, data } = migration;
+    const affected = validateDistrictMigration(previous.rows, migration);
+    const districts = new Map(previous.districts);
+    const activeCodes = new Set(active.map(({ code }) => code));
+    const districtFeatures = data.features.filter(({ properties }) => activeCodes.has(String(properties?.adcode)));
+    for (const row of active) districts.set(row.code, validateDistrictFeature(row,
+        districtFeatures.find(({ properties }) => String(properties.adcode) === row.code)));
+    const patch = indexTownships(roster, { ...data, features: data.features.filter((feature) => !districtFeatures.includes(feature)) });
+    if (districtFeatures.length !== active.length || patch.missing.length
+        || roster.some(({ parent }) => !activeCodes.has(parent))) throw new Error('区县迁移缺少完整的乡镇边界');
+    const overlay = { retired: [...new Set([...(previous.overlay?.retired ?? []), ...retired])],
+        active: [...(previous.overlay?.active ?? []).filter(({ code }) => !affected.has(code)), ...active] };
+    const townships = [...previous.townships.filter(({ row }) => !affected.has(row.parent)), ...patch.index.values()];
+    const sources = [...previous.sources.filter(({ sha256 }) => sha256 !== source.sha256), source];
+    const inputs = prepareInputs({ rows: mergeDistrictRows(previous.rows, overlay), townships, sources,
+        missing: previous.coverage.missing.filter(({ parent }) => !affected.has(parent)) });
+    return { ...inputs, overlay, districts, affected };
+}
+
+/**
+ * @description 限定迁移只涉及同一个有效父级下的区县，并拒绝覆盖其他层级。
+ * @param {Array} rows 已发布区划。
+ * @param {object} migration 迁移范围及独立名录。
+ * @returns {Set<string>} 本次可替换或退役的区县编码。
+ */
+function validateDistrictMigration(rows, { active, retired, roster }) {
+    if (!Array.isArray(active) || !active.length || !Array.isArray(retired) || !Array.isArray(roster)) {
+        throw new Error('区县迁移必须提供完整名录');
+    }
+    const parent = active[0].parent;
+    const index = new Map(rows.map((row) => [row.code, row]));
+    const affected = new Set([...active.map(({ code }) => code), ...retired]);
+    if (affected.size !== active.length + retired.length || retirementConflicts(index, affected, parent)
+        || active.some((row) => row.parent !== parent || !roster.some((town) => town.parent === row.code))) {
+        throw new Error('区县迁移范围不一致');
+    }
+    return affected;
+}
+
+function retirementConflicts(index, affected, parent) {
+    return !['province', 'city'].includes(index.get(parent)?.level) || [...affected].some((code) => {
+        const row = index.get(code);
+        return !/^\d{6}$/.test(code) || (row && (row.level !== 'district' || row.parent !== parent));
+    });
+}
+
+/**
+ * @description 用已验证的本地区县替代远程旧名录，再检查所有父级仍存在。
+ * @param {Array} rows 远程区划。
+ * @param {object} overlay 已发布的区县迁移。
+ * @returns {Array} 合并后区划。
+ */
+function mergeDistrictRows(rows, { retired, active }) {
+    const excluded = new Set([...retired, ...active.map(({ code }) => code)]);
+    const combined = [...rows.filter(({ code }) => !excluded.has(code)), ...active];
+    const codes = new Set(combined.map(({ code }) => code));
+    if (combined.some(({ code, parent }) => code !== ROOT_CODE && !codes.has(parent))) {
+        throw new Error('区县迁移后存在未处理的下级区划');
+    }
+    return combined;
+}
+
+/**
+ * @description 从单一数据目录读取已经核验并发布的区县边界。
+ * @param {string} folder 数据目录。
+ * @param {Array} active 由迁移覆盖的区县。
+ * @returns {Promise<Map>} 区县边界。
+ */
+async function readOverlayDistricts(folder, active) {
+    return new Map(await Promise.all(active.map(async (row) => [row.code,
+        validateDistrictFeature(row, JSON.parse(await readFile(resolve(folder, getBoundaryFile(row)), 'utf8')).features?.[0])])));
+}
+
+/**
+ * @description 检查本地替代区县的身份和边界结构。
+ * @param {object} row 区县记录。
+ * @param {object} feature 区县面。
+ * @returns {object} 已验证边界。
+ */
+function validateDistrictFeature(row, feature) {
+    if (row.level !== 'district' || !/^\d{6}$/.test(row.code) || !/^\d{6}$/.test(row.parent)
+        || !hasBoundary(feature) || String(feature.properties?.adcode) !== row.code
+        || feature.properties.name !== row.name || String(feature.properties.parent?.adcode) !== row.parent) {
+        throw new Error(`本地区县边界无效：${row.code}`);
+    }
+    return feature;
+}
+
+/**
+ * @description 仅对显式列出的同码、同名、同父级区划应用已审核的边界更新。
+ * @param {Array} townships 已发布乡镇。
+ * @param {Map} index 通过名录和几何结构检查的补包。
+ * @param {object} expectedHashes 按乡镇编码声明的原始文件 SHA-256。
+ * @returns {Promise<void>} 校验全部原文件之后，在内存中应用更新。
+ */
+async function applyTownshipReplacements(townships, index, expectedHashes = {}) {
+    if (!expectedHashes || typeof expectedHashes !== 'object' || Array.isArray(expectedHashes)) {
+        throw new Error('replaceTownships 必须为编码到原边界 SHA-256 的映射');
+    }
+    const positions = new Map(townships.map(({ row }, position) => [row.code, position]));
+    const updates = [];
+    for (const [code, sha256] of Object.entries(expectedHashes)) {
+        const position = positions.get(code);
+        const entry = index.get(code);
+        const previous = townships[position];
+        if (!entry || !previous || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)
+            || !isSameTownship(entry.row, previous.row)) {
+            throw new Error(`乡镇替换必须保持原有编码、名称和父级：${code}`);
+        }
+        const bytes = await readFile(resolve(previous.folder, getBoundaryFile(previous.row)));
+        if (isDeepStrictEqual(JSON.parse(bytes), formatBoundary(entry.row, entry.feature))) continue;
+        if (createHash('sha256').update(bytes).digest('hex') !== sha256) throw new Error(`原乡镇边界摘要不符：${code}`);
+        updates.push([position, entry]);
+    }
+    for (const [position, entry] of updates) townships[position] = entry;
+}
+
+/**
+ * @description 比对行政身份，不把已发布记录中的可选空字段当成变更。
+ * @param {object} entry 补包记录。
+ * @param {object} previous 已发布记录。
+ * @returns {boolean} 行政身份一致时返回 true。
+ */
+function isSameTownship(entry, previous) {
+    return entry.code === previous.code && entry.name === previous.name && entry.parent === previous.parent
+        && entry.sourceParentCode === previous.sourceParentCode;
 }
 
 /**
@@ -437,7 +596,7 @@ async function replaceFile(pending, file) {
 async function collectChanges(folder, inputs, get) {
     const changes = new Map();
     await runWorkers(inputs.rows, async (row) => queueChange(changes, resolve(folder, getBoundaryFile(row)),
-        formatBoundary(row, await readDataVBoundary(row, get))));
+        formatBoundary(row, inputs.districts.get(row.code) ?? await readDataVBoundary(row, get))));
     await runWorkers(inputs.townships.filter((item) => item.folder !== folder), async (item) =>
         queueChange(changes, resolve(folder, getBoundaryFile(item.row)),
             formatBoundary(item.row, await readTownshipBoundary(item))));
@@ -461,6 +620,7 @@ async function queueIndexes(changes, folder, inputs) {
     const parents = new Set(all.map(({ parent }) => parent));
     const catalog = all.map((row) => ({ ...row, file: getBoundaryFile(row), hasChildren: parents.has(row.code) }));
     const metadata = { format: 1, coordinateSystem: COORDINATES, townshipCount: townships.length,
+        ...(inputs.overlay ? { districtOverlay: inputs.overlay } : {}),
         townshipSources: sources.map(({ source, version, license, sha256, parentCodeMappings: mappings }) => ({
             source, version, license, sha256, ...(mappings?.length ? { parentCodeMappings: mappings } : {})
         })) };
@@ -476,15 +636,18 @@ async function queueIndexes(changes, folder, inputs) {
  * @param {Array<string>} obsolete 待删除的旧省市区边界相对路径。
  * @returns {Promise<number>} 删除的旧边界数量。
  */
-async function publishChanges(folder, changes, obsolete) {
+async function publishChanges(folder, changes, { obsolete, isMigration }) {
     const indexPaths = new Set(INDEX_FILES.map(name => resolve(folder, name)));
+    const boundaries = {};
     for (const [file, content] of changes) {
-        if (!indexPaths.has(file)) await publishFile(file, content);
+        if (indexPaths.has(file)) continue;
+        if (isMigration) boundaries[relative(folder, file).replaceAll('\\', '/')] = content;
+        else await publishFile(file, content);
     }
     const indexes = Object.fromEntries(INDEX_FILES.filter(name => changes.has(resolve(folder, name)))
         .map(name => [name, changes.get(resolve(folder, name))]));
     if (!Object.keys(indexes).length && !obsolete.length) return 0;
-    await publishFile(resolve(folder, PUBLISH_JOURNAL), JSON.stringify({ format: 1, indexes, obsolete }));
+    await publishFile(resolve(folder, PUBLISH_JOURNAL), JSON.stringify({ format: 1, indexes, obsolete, boundaries }));
     return (await recoverPendingPublish(folder)).removed;
 }
 
@@ -498,13 +661,19 @@ async function recoverPendingPublish(folder) {
     const text = await readFile(journal, 'utf8').catch(ignoreMissing);
     if (text === undefined) return null;
     const record = JSON.parse(text);
+    const boundaries = Object.entries(record?.boundaries ?? {});
     if (record?.format !== 1 || !record.indexes || !Array.isArray(record.obsolete)
         || Object.entries(record.indexes).some(([name, content]) => !INDEX_FILES.includes(name) || typeof content !== 'string')
+        || boundaries.some(([file, content]) => !REGION_FILE.test(file) || typeof content !== 'string')
         || record.obsolete.some(file => typeof file !== 'string' || !REGION_FILE.test(file))) {
         throw new Error('地图索引恢复日志无效，已停止更新以保护数据目录');
     }
-    for (const content of Object.values(record.indexes)) JSON.parse(content);
+    for (const content of [...Object.values(record.indexes), ...boundaries.map(([, value]) => value)]) JSON.parse(content);
     let updated = 0;
+    for (const [file, content] of boundaries) {
+        await publishFile(resolve(folder, file), content);
+        updated++;
+    }
     for (const name of INDEX_FILES) {
         const content = record.indexes[name];
         if (!content || content === await readFile(resolve(folder, name), 'utf8').catch(ignoreMissing)) continue;
@@ -535,11 +704,13 @@ async function removeObsolete(folder, obsolete) {
  * @param {Array} rows 最新名录。
  * @returns {Promise<Array>} 待移除的规范边界路径。
  */
-async function listRemovedBoundaries(folder, rows) {
+async function listRemovedBoundaries(folder, { rows, townships, affected }) {
     const previous = await readFile(resolve(folder, 'catalog.json'), 'utf8').catch(ignoreMissing);
     if (previous === undefined) return [];
-    const active = new Set(rows.map(getBoundaryFile));
-    return JSON.parse(previous).filter(({ code, level }) => /^\d{6}$/.test(code) && STORED_LEVELS.has(level))
+    const active = new Set([...rows, ...townships.map(({ row }) => row)].map(getBoundaryFile));
+    return JSON.parse(previous).filter(({ code, level, parent }) =>
+        (/^\d{6}$/.test(code) && STORED_LEVELS.has(level)) ||
+        (level === 'township' && /^\d{9}$/.test(code) && /^\d{6}$/.test(parent) && affected?.has(parent)))
         .map(getBoundaryFile).filter((file) => !active.has(file)).map((file) => resolve(folder, file));
 }
 
@@ -559,9 +730,9 @@ async function downloadDataset(output, configPath, get = download) {
     const base = existing ? folder : resolve(__dirname, 'map-data');
     const inputs = await readInputs(base, configPath, get);
     const changes = await collectChanges(folder, inputs, get);
-    const obsolete = (await listRemovedBoundaries(folder, inputs.rows))
+    const obsolete = (await listRemovedBoundaries(folder, inputs))
         .map(file => relative(folder, file).replaceAll('\\', '/'));
-    const removed = await publishChanges(folder, changes, obsolete);
+    const removed = await publishChanges(folder, changes, { obsolete, isMigration: !!inputs.affected });
     return { updated: changes.size, removed };
 }
 
