@@ -22,6 +22,7 @@ const MIN_PARENT_OVERLAP = 0.95;
 const DATA_LEVELS = new Set(['country', 'province', 'city', 'district']);
 const STORED_LEVELS = new Set(['china', 'province', 'city', 'district']);
 const NON_MAINLAND_PREFIXES = new Set(['71', '81', '82']);
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 /**
  * @description 从 HTTPS 下载 JSON 字节；非 HTTPS 地址不能作为远程数据源。
@@ -180,10 +181,19 @@ function indexDataV(infos) {
     }));
     const index = new Set(rows.map(({ code }) => code));
     if (!index.has(ROOT_CODE) || rows.some(({ code, name, parent }) => !/^\d{6}$/.test(code)
-        || !name || !DATA_LEVELS.has(infos[code].level) || (code !== ROOT_CODE && !index.has(parent)))) {
+        || !isValidRegionName(name) || !DATA_LEVELS.has(infos[code].level) || (code !== ROOT_CODE && !index.has(parent)))) {
         throw new Error('DataV 名录存在无效区划或缺少父级');
     }
     return rows;
+}
+
+/**
+ * @description 拒绝历史解码遗留的替换字符，不猜测区划名称。
+ * @param {unknown} name 区划名称。
+ * @returns {boolean} 名称可以进入发布目录时返回 true。
+ */
+function isValidRegionName(name) {
+    return typeof name === 'string' && !!name.trim() && !name.includes('\uFFFD');
 }
 
 /**
@@ -255,7 +265,8 @@ function listUncoveredParents(rows, townships) {
 
 async function readInputs(folder, configPath, get) {
     const metadata = JSON.parse(await readFile(resolve(folder, 'metadata.json'), 'utf8'));
-    const upstream = indexDataV(JSON.parse(await get(`${DATAV}infos.json`)));
+    const raw = await get(`${DATAV}infos.json`);
+    const upstream = indexDataV(JSON.parse(typeof raw === 'string' ? raw : UTF8_DECODER.decode(raw)));
     const overlay = metadata.districtOverlay;
     const rows = overlay ? mergeDistrictRows(upstream, overlay) : upstream;
     const previous = await readPreviousDataset(folder, rows);
